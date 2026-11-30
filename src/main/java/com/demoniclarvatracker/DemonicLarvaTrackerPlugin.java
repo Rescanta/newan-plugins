@@ -28,6 +28,7 @@ package com.demoniclarvatracker;
 
 import com.google.inject.Provides;
 import java.awt.Color;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -43,6 +44,7 @@ import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
 import net.runelite.api.EnumID;
 import net.runelite.api.GameState;
+import net.runelite.api.HeadIcon;
 import net.runelite.api.Hitsplat;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.NPC;
@@ -342,7 +344,8 @@ public class DemonicLarvaTrackerPlugin extends Plugin implements RenderCallback
 			npc.setAnimationFrame(0);
 		}
 
-		log.debug("{} - onNpcSpawned: {} ({})", client.getTickCount(), npc.getName(), npc.getIndex());
+		log.debug("{} - onNpcSpawned: {} ({}) overheads={} {}", client.getTickCount(), npc.getName(), npc.getIndex(),
+			Arrays.toString(npc.getOverheadArchiveIds()), Arrays.toString(npc.getOverheadSpriteIds()));
 	}
 
 	@Subscribe
@@ -732,6 +735,11 @@ public class DemonicLarvaTrackerPlugin extends Plugin implements RenderCallback
 			larva.dequeueDamage(damage);
 			if (larva.hasQueuedDamage())
 			{
+				if (larva.isDead())
+				{
+					// the predicted damage is still landing, so restart the failsafe timeout
+					larva.kill(client.getTickCount());
+				}
 				continue;
 			}
 
@@ -772,13 +780,44 @@ public class DemonicLarvaTrackerPlugin extends Plugin implements RenderCallback
 		}
 
 		final var larva = larvae.get(interactingNpc);
-		if (larva == null || larva.isDead() || larva.isXpProcessed())
+		if (larva == null)
+		{
+			log.debug("{} - processXpDrops (skipping): larva null", client.getTickCount());
+			return;
+		}
+
+		// autocast spells hit for 1 around the target. demonbane spells and powered staves
+		// hit a single larva for full damage, so the xp all goes to the target
+		if ((attackStyle == AttackStyle.CASTING || attackStyle == AttackStyle.DEFENSIVE_CASTING) &&
+			client.getVarpValue(VarPlayerID.COM_MODE) == 4)
+		{
+			// enum 1986 maps the autocast varbit to the spell
+			final var spell = client.getEnum(1986).getIntValue(client.getVarbitValue(VarbitID.AUTOCAST_SPELL));
+			final var spellName = spell <= 0 ? null : client.getItemDefinition(spell).getStringValue(ParamID.SPELL_NAME);
+			log.debug("{} - processXpDrops: autocast spell={} ({})", client.getTickCount(), spellName, spell);
+			if (spellName == null || !spellName.contains("Demonbane"))
+			{
+				processMagicXpDrops(larva, xpDrops);
+				return;
+			}
+		}
+
+		if (larva.isDead() || larva.isXpProcessed())
 		{
 			log.debug("{} - processXpDrops (skipping): larva null/dead/processed", client.getTickCount());
 			return;
 		}
 
 		final var npc = larva.getNpc();
+
+		// xp is not per target: a hit on the boss gives xp while
+		// targeting a larva that is immune to the current style
+		if (!canDamage(npc, attackStyle))
+		{
+			log.debug("{} - processXpDrops (skipping): {} ({}) is immune to attackStyle={}",
+				client.getTickCount(), npc.getName(), npc.getIndex(), attackStyle);
+			return;
+		}
 
 		for (final var entry : xpDrops.entrySet())
 		{
@@ -800,23 +839,75 @@ public class DemonicLarvaTrackerPlugin extends Plugin implements RenderCallback
 
 			larva.setXpProcessed(true);
 
-			final var damage = calcDamageFromXpDrop(skill, xp);
-			larva.damage(damage);
+			damageLarva(larva, calcDamageFromXpDrop(skill, xp));
+		}
+	}
 
-			if (larva.isDead())
+	private void processMagicXpDrops(final Larva target, final Map<Skill, Integer> xpDrops)
+	{
+		final var skill = attackStyle == AttackStyle.CASTING ? Skill.HITPOINTS : Skill.DEFENCE;
+		final var xp = xpDrops.get(skill);
+		if (xp == null)
+		{
+			return;
+		}
+
+		// magic hits a larva for 1 at a time, and a barrage also hits every larva around its
+		// target, so hand out the xp 1 damage per larva instead of all to the target.
+		// any xp left over is from the boss
+		var damage = calcDamageFromXpDrop(skill, xp);
+		final var area = target.getNpc().getWorldArea();
+
+		final var hit = new ArrayList<Larva>();
+		hit.add(target);
+		for (final var larva : larvae.values())
+		{
+			if (larva != target && larva.getNpc().getWorldArea().distanceTo(area) <= 1)
 			{
-				larva.kill(client.getTickCount());
-
-				log.debug("{} - processXpDrops (killed): {} ({}) damage={} queuedDamage={} hp={} deathTick={}",
-					client.getTickCount(), npc.getName(), npc.getIndex(), damage, larva.getQueuedDamage(), larva.getHp(), larva.getDeathTick());
+				hit.add(larva);
 			}
-			else
+		}
+
+		for (final var larva : hit)
+		{
+			if (damage <= 0)
 			{
-				larva.resetDeathTick();
-
-				log.debug("{} - processXpDrops (alive): {} ({}) damage={} queuedDamage={} hp={} deathTick={}",
-					client.getTickCount(), npc.getName(), npc.getIndex(), damage, larva.getQueuedDamage(), larva.getHp(), larva.getDeathTick());
+				break;
 			}
+
+			final var npc = larva.getNpc();
+			if (larva.isDead() || larva.isXpProcessed() || !canDamage(npc, attackStyle))
+			{
+				log.debug("{} - processMagicXpDrops (skipping): {} ({}) dead/processed/immune",
+					client.getTickCount(), npc.getName(), npc.getIndex());
+				continue;
+			}
+
+			larva.setXpProcessed(true);
+			damageLarva(larva, 1);
+			damage--;
+		}
+	}
+
+	private void damageLarva(final Larva larva, final int damage)
+	{
+		final var npc = larva.getNpc();
+
+		larva.damage(damage);
+
+		if (larva.isDead())
+		{
+			larva.kill(client.getTickCount());
+
+			log.debug("{} - processXpDrops (killed): {} ({}) damage={} queuedDamage={} hp={} deathTick={}",
+				client.getTickCount(), npc.getName(), npc.getIndex(), damage, larva.getQueuedDamage(), larva.getHp(), larva.getDeathTick());
+		}
+		else
+		{
+			larva.resetDeathTick();
+
+			log.debug("{} - processXpDrops (alive): {} ({}) damage={} queuedDamage={} hp={} deathTick={}",
+				client.getTickCount(), npc.getName(), npc.getIndex(), damage, larva.getQueuedDamage(), larva.getHp(), larva.getDeathTick());
 		}
 	}
 
@@ -1004,6 +1095,79 @@ public class DemonicLarvaTrackerPlugin extends Plugin implements RenderCallback
 		return id == NpcID.DOM_DEMONIC_ENERGY || id == NpcID.DOM_DEMONIC_ENERGY_RANGE ||
 			id == NpcID.DOM_DEMONIC_ENERGY_MAGE || id == NpcID.DOM_DEMONIC_ENERGY_MELEE ||
 			id == NpcID.DOM_DEMONIC_ENERGY_GIANT_RANGE || id == NpcID.DOM_DEMONIC_ENERGY_GIANT_MAGE;
+	}
+
+	private static boolean canDamage(final NPC npc, final AttackStyle attackStyle)
+	{
+		switch (npc.getId())
+		{
+			case NpcID.DOM_DEMONIC_ENERGY_MELEE:
+				return attackStyle == AttackStyle.ACCURATE || attackStyle == AttackStyle.AGGRESSIVE ||
+					attackStyle == AttackStyle.DEFENSIVE || attackStyle == AttackStyle.CONTROLLED;
+			case NpcID.DOM_DEMONIC_ENERGY_RANGE:
+			case NpcID.DOM_DEMONIC_ENERGY_GIANT_RANGE:
+				return attackStyle == AttackStyle.RANGING || attackStyle == AttackStyle.LONGRANGE;
+			case NpcID.DOM_DEMONIC_ENERGY_MAGE:
+			case NpcID.DOM_DEMONIC_ENERGY_GIANT_MAGE:
+				return attackStyle == AttackStyle.CASTING || attackStyle == AttackStyle.DEFENSIVE_CASTING;
+			default:
+				// delve 1-3 larvae share the base id and may have a random protection prayer
+				return !isProtectedFrom(npc, attackStyle);
+		}
+	}
+
+	private static boolean isProtectedFrom(final NPC npc, final AttackStyle attackStyle)
+	{
+		final var archiveIds = npc.getOverheadArchiveIds();
+		final var spriteIds = npc.getOverheadSpriteIds();
+		if (archiveIds == null || spriteIds == null)
+		{
+			return false;
+		}
+
+		for (var i = 0; i < Math.min(archiveIds.length, spriteIds.length); i++)
+		{
+			final var spriteId = spriteIds[i];
+			if (archiveIds[i] != SpriteID.HEADICONS_PRAYER || spriteId < 0 || spriteId >= HeadIcon.values().length)
+			{
+				continue;
+			}
+
+			final var headIcon = HeadIcon.values()[spriteId];
+			switch (attackStyle)
+			{
+				case ACCURATE:
+				case AGGRESSIVE:
+				case DEFENSIVE:
+				case CONTROLLED:
+					if (headIcon == HeadIcon.MELEE || headIcon == HeadIcon.RANGE_MELEE ||
+						headIcon == HeadIcon.MAGE_MELEE || headIcon == HeadIcon.RANGE_MAGE_MELEE)
+					{
+						return true;
+					}
+					break;
+				case RANGING:
+				case LONGRANGE:
+					if (headIcon == HeadIcon.RANGED || headIcon == HeadIcon.RANGE_MAGE ||
+						headIcon == HeadIcon.RANGE_MELEE || headIcon == HeadIcon.RANGE_MAGE_MELEE)
+					{
+						return true;
+					}
+					break;
+				case CASTING:
+				case DEFENSIVE_CASTING:
+					if (headIcon == HeadIcon.MAGIC || headIcon == HeadIcon.RANGE_MAGE ||
+						headIcon == HeadIcon.MAGE_MELEE || headIcon == HeadIcon.RANGE_MAGE_MELEE)
+					{
+						return true;
+					}
+					break;
+				default:
+					break;
+			}
+		}
+
+		return false;
 	}
 
 	private void expandLootUI(final int itemCount, final boolean claimed)

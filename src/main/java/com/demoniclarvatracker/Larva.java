@@ -19,6 +19,8 @@ class Larva
 
 	private final int maxHp;
 	private int hp;
+	// hp last read from the health bar
+	private int knownHp;
 
 	private int queuedDamage;
 
@@ -48,6 +50,7 @@ class Larva
 		}
 
 		this.hp = maxHp;
+		this.knownHp = maxHp;
 	}
 
 	boolean isDead()
@@ -75,6 +78,8 @@ class Larva
 	void revive()
 	{
 		recalcHp();
+		// without a health bar recalcHp can't undo the prediction
+		hp = knownHp;
 		queuedDamage = 0;
 		deathTick = 0;
 	}
@@ -90,6 +95,7 @@ class Larva
 		}
 
 		hp = (int) (maxHp * ((double) ratio / scale));
+		knownHp = hp;
 	}
 
 	boolean isTimedOut(final int tick, final int timeout)
